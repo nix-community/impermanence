@@ -133,6 +133,17 @@ let
           doesn't work.
         '';
       };
+      mountOptions = mkOption {
+        type = listOf str;
+        default = config.mountOptions;
+        defaultText = "environment.persistence.‹name›.mountOptions";
+        example = [ "nosuid" "nodev" ];
+        description = ''
+          Extra options for the bind mount. Replaces the storage
+          location's `mountOptions`.
+          Ignored when the file is symlinked instead.
+        '';
+      };
       filePath = mkOption {
         type = path;
         internal = true;
@@ -164,6 +175,16 @@ let
         example = true;
         description = ''
           Whether to allow newer GIO-based applications to trash files.
+        '';
+      };
+      mountOptions = mkOption {
+        type = listOf str;
+        default = config.mountOptions;
+        defaultText = "environment.persistence.‹name›.mountOptions";
+        example = [ "noexec" "nosuid" "nodev" ];
+        description = ''
+          Extra options for the bind mount. Replaces the storage
+          location's `mountOptions`.
         '';
       };
       # Save the default permissions at the level the
@@ -323,6 +344,16 @@ in
           example = true;
           description = ''
             Whether to allow newer GIO-based applications to trash files.
+          '';
+        };
+
+        mountOptions = mkOption {
+          type = listOf str;
+          default = [ ];
+          example = [ "nosuid" "nodev" ];
+          description = ''
+            Default extra bind mount options for every file and
+            directory in this persistent storage location.
           '';
         };
 
