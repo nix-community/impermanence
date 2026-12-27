@@ -56,12 +56,17 @@
         (system:
           let
             pkgs = nixpkgs.legacyPackages.${system};
+            importCheck = test:
+              import test {
+                inherit nixpkgs system;
+                modules = [ self.nixosModule ];
+              };
             mkTest = { name, configuration }:
               pkgs.testers.runNixOSTest {
                 inherit name;
                 nodes = {
                   persistence =
-                    { config, ... }:
+                    { ... }:
                     {
                       virtualisation.diskImage = "./persistent.qcow2";
                       virtualisation.graphics = false;
@@ -130,7 +135,13 @@
                     nixos = nodes.persistence.environment.persistence.main;
                     nixos-users = nodes.persistence.environment.persistence.main.users.bird or { };
                     home-manager = nodes.persistence.home-manager.users.bird.home.persistence.main or { };
-                    main = lib.zipAttrsWith (_name: lib.flatten) [ nixos nixos-users home-manager ];
+                    main = lib.zipAttrsWith
+                      (name: values:
+                        if lib.elem name [ "files" "directories" "hierarchy" ] then
+                          lib.concatMap lib.attrValues (lib.flatten values)
+                        else
+                          lib.flatten values)
+                      [ nixos nixos-users home-manager ];
                   in
                   ''
                     persistence.start(allow_reboot=True)
@@ -141,16 +152,16 @@
 
                     ${lib.concatMapStrings (file:
                       let
-                        targetFile = self.lib.concatPaths [ file.persistentStoragePath file.filePath ];
+                        targetFile = file.source;
                       in ''
                         persistence.wait_for_file("${targetFile}", 1)
-                        persistence.succeed("diff ${targetFile} ${file.filePath}")
+                        persistence.succeed("diff ${targetFile} ${file.destination}")
                       '')
                       main.files}
 
                     ${lib.concatMapStrings (dir:
                       let
-                        targetDir = self.lib.concatPaths [ dir.persistentStoragePath dir.dirPath ];
+                        targetDir = dir.source;
                         group =
                           if dir.group == null then
                             nodes.persistence.users.users.${dir.user}.group
@@ -158,7 +169,7 @@
                             dir.group;
                       in ''
                         persistence.wait_for_file("${targetDir}", 1)
-                        persistence.succeed("diff <(stat -c '%Hd %Ld %i' ${targetDir}) <(stat -c '%Hd %Ld %i' ${dir.dirPath})")
+                        persistence.succeed("diff <(stat -c '%Hd %Ld %i' ${targetDir}) <(stat -c '%Hd %Ld %i' ${dir.destination})")
                         persistence.succeed("test ${dir.user} = $(stat -c %U ${targetDir})")
                         persistence.succeed("test ${group} = $(stat -c %G ${targetDir})")
                         persistence.succeed("test ${dir.mode} = $(stat -c %#01a ${targetDir})")
@@ -187,21 +198,36 @@
 
                     ${lib.concatMapStrings (file:
                       let
-                        targetFile = self.lib.concatPaths [ file.persistentStoragePath file.filePath ];
+                        targetFile = file.source;
                       in ''
                         persistence.wait_for_file("${targetFile}", 1)
                         ${if file.method == "auto" then ''
-                          persistence.succeed("diff <(stat -c '%Hd %Ld %i' ${targetFile}) <(stat -c '%Hd %Ld %i' ${file.filePath})")
+                          persistence.succeed("diff <(stat -c '%Hd %Ld %i' ${targetFile}) <(stat -c '%Hd %Ld %i' ${file.destination})")
                         '' else ''
-                          persistence.succeed("test ${targetFile} = $(readlink -f ${file.filePath})")
+                          persistence.succeed("test ${targetFile} = $(readlink -f ${file.destination})")
                         ''}
-                        persistence.succeed("diff ${targetFile} ${file.filePath}")
+                        persistence.succeed("diff ${targetFile} ${file.destination}")
                       '')
                       main.files}
                   '';
               };
           in
           {
+            formatter = pkgs.callPackage
+              ({ lib, runCommand, self }: runCommand "impermanence-flake-formatter-check"
+                {
+                  inherit self;
+                  check = lib.getExe (self.formatter.${system}.override { checkMode = true; });
+                } ''
+                cd "$self" || exit
+                "$check" || exit
+                echo OK > "$out"
+              '')
+              {
+                inherit self;
+              };
+            modules = importCheck ./tests/modules.nix;
+            nixos-permissions = importCheck ./tests/nixos.nix;
             nixos = mkTest {
               name = "nixos-persistence";
               configuration = {
@@ -262,5 +288,129 @@
             };
           }
         );
+
+      formatter = forAllSystems (system:
+        let
+          formatterPkgs = lib.makeScope nixpkgs.legacyPackages.${system}.newScope (self:
+            let
+              inherit (self) callPackage;
+            in
+            {
+              filterByMimeType = callPackage
+                ({ file
+                 , findutils
+                 , lib
+                 , writers
+                 }: writers.writeBashBin "filter-by-mime-type"
+                  {
+                    makeWrapperArgs = [
+                      "--prefix"
+                      "PATH"
+                      ":"
+                      (lib.makeBinPath [ file findutils ])
+                    ];
+                  } ''
+                  mime_type="''${1?missing require MIME type}"
+                  shift &>/dev/null || :
+
+                  xargs -0 "$@" -- file --mime-type --no-pad --print0 --print0 | while read -d $'\0' next; do
+                    if [[ -z "''${file:-}" ]]; then
+                      file="$next"
+                    else
+                      if [[ "$next" = "$mime_type" ]]; then
+                        printf -- '%s\0' "$file"
+                      fi
+                      unset file
+                    fi
+                  done
+                '')
+                { };
+
+              filterShellScripts = callPackage
+                ({ filterByMimeType
+                 , lib
+                 , writers
+                 }: writers.writeBashBin "filter-shell-scripts" ''
+                  exec -a "$0" ${lib.getExe filterByMimeType} 'text/x-shellscript'
+                '')
+                { };
+
+              filterTextFiles = callPackage
+                ({ filterByMimeType
+                 , lib
+                 , writers
+                 }: writers.writeBashBin "filter-text-files" ''
+                  exec -a "$0" ${lib.getExe filterByMimeType} 'text/plain'
+                '')
+                { };
+
+              formatter = callPackage
+                ({ deadnix
+                 , filterShellScripts
+                 , filterTextFiles
+                 , findutils
+                 , nixpkgs-fmt
+                 , shellcheck
+                 , shfmt
+                 , lib
+                 , writers
+                 , checkMode ? false
+                 }: writers.writeBashBin "impermanence-flake-formatter"
+                  {
+                    makeWrapperArgs = [
+                      "--prefix"
+                      "PATH"
+                      ":"
+                      (lib.makeBinPath [ deadnix filterShellScripts filterTextFiles findutils nixpkgs-fmt shellcheck shfmt ])
+                    ];
+                  } ''
+                  rc=0
+
+                  if (( "$#" == 0 )); then
+                    set -- .
+                  fi
+
+                  nix_expressions() {
+                    find "$@" -type f -name '*.nix' -print0 | filter-text-files
+                  }
+
+                  shell_scripts() {
+                    find "$@" -type f -print0 | filter-shell-scripts
+                  }
+
+                  declare -a failed=()
+
+                  { nix_expressions | xargs -0 -- nixpkgs-fmt ${lib.optionalString checkMode "--check"} ; } || {
+                    rc="$?"
+                    failed+=(nixpkgs-fmt)
+                  }
+
+                  { nix_expressions | xargs -0 -- deadnix ${if checkMode then "--fail" else "--edit"} ; } || {
+                      rc="$?"
+                      failed+=('nixpkgs-fmt')
+                  }
+
+                  { shell_scripts | xargs -0 -- shfmt -i 4 ${if checkMode then "-d" else "-w"} ; } || {
+                    rc="$?"
+                    failed+=(shfmt)
+                  }
+
+                  ${lib.optionalString checkMode ''
+                  { shell_scripts | xargs -0 -- shellcheck ; } || {
+                      rc="$?"
+                      failed+=('shellcheck')
+                  }
+
+                  if (( "''${#failed[@]}" > 0 )); then
+                    printf 1>&2 -- 'FAIL: %s\n' "''${failed[@]}"
+                  fi
+                  ''}
+
+                  exit "$rc"
+                '')
+                { };
+            });
+        in
+        formatterPkgs.formatter);
     };
 }

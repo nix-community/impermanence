@@ -4,8 +4,6 @@ let
   inherit (lib)
     attrNames
     attrValues
-    mapAttrsToList
-    zipAttrsWith
     flatten
     mkAfter
     mkOption
@@ -16,6 +14,7 @@ let
     unique
     concatMap
     concatMapStrings
+    concatMapStringsSep
     escapeShellArg
     escapeShellArgs
     recursiveUpdate
@@ -51,49 +50,33 @@ let
     concatPaths
     parentsOf
     duplicates
+    toposortDirs
+    extractPersistentStoragePaths
+    recursivePersistentPaths
     ;
 
   inherit (config.users) users;
 
-  cfg = config.environment.persistence;
+  allPersistentStoragePaths = extractPersistentStoragePaths config;
 
-  # All persistent storage path submodule values zipped together into
-  # one set. This includes paths from the Home Manager persistence
-  # module and `users` submodules.
-  allPersistentStoragePaths =
-    let
-      # All enabled system paths
-      nixos = filter (v: v.enable) (attrValues cfg);
+  inherit (allPersistentStoragePaths) files directories hierarchy;
 
-      # Get the files and directories from the `users` submodules of
-      # enabled system paths
-      nixosUsers = flatten (map attrValues (catAttrs "users" nixos));
-
-      # Fetch enabled paths from all Home Manager users who have the
-      # persistence module loaded
-      homeManager =
-        let
-          paths = flatten
-            (mapAttrsToList
-              (_name: value:
-                attrValues (value.home.persistence or { }))
-              config.home-manager.users or { });
-        in
-        filter (v: v.enable) paths;
-    in
-    zipAttrsWith (_: flatten) (nixos ++ nixosUsers ++ homeManager);
-
-  inherit (allPersistentStoragePaths) files directories;
+  # Topologically sort the directories we need to create, chown, chmod, etc.
+  # The idea is to handle more "fundamental" directories (fewer "/" elements)
+  # first, and also to prefer explicitly-defined directories over
+  # implicitly-defined ones (<- created as parent directories of
+  # explicitly-specified files).
+  sortedDirs = toposortDirs (hierarchy ++ directories);
 
   mountFile = pkgs.runCommand "persistence-mount-file" { buildInputs = [ pkgs.bash ]; } ''
     cp ${./mount-file.bash} $out
     patchShebangs $out
   '';
 
-  mkPersistFile = { filePath, persistentStoragePath, method, enableDebugging, ... }:
+  mkPersistFile = { source, destination, method, enableDebugging, ... }:
     let
-      mountPoint = filePath;
-      targetFile = concatPaths [ persistentStoragePath filePath ];
+      mountPoint = destination;
+      targetFile = source;
       args = escapeShellArgs [
         mountPoint
         targetFile
@@ -105,11 +88,6 @@ let
       ${mountFile} ${args}
     '';
 
-  defaultPerms = {
-    mode = "0755";
-    user = "root";
-    group = "root";
-  };
 in
 {
   options = {
@@ -235,10 +213,10 @@ in
           {
             systemd.services =
               let
-                mkPersistFileService = { filePath, persistentStoragePath, ... }@args:
+                mkPersistFileService = { source, destination, ... }@args:
                   let
-                    targetFile = concatPaths [ persistentStoragePath filePath ];
-                    mountPoint = escapeShellArg filePath;
+                    targetFile = source;
+                    mountPoint = escapeShellArg destination;
                   in
                   {
                     "persist-${escapeSystemdPath targetFile}" = {
@@ -268,11 +246,11 @@ in
 
             boot.initrd.systemd.mounts =
               let
-                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, ... }: {
+                mkBindMount = { source, destination, hideMount, allowTrash, ... }: {
                   wantedBy = [ "initrd.target" ];
                   before = [ "initrd-nixos-activation.service" ];
-                  where = concatPaths [ "/sysroot" dirPath ];
-                  what = concatPaths [ "/sysroot" persistentStoragePath dirPath ];
+                  where = concatPaths [ "/sysroot" destination ];
+                  what = concatPaths [ "/sysroot" source ];
                   unitConfig.DefaultDependencies = false;
                   type = "none";
                   options = concatStringsSep "," ([
@@ -283,17 +261,17 @@ in
                     "x-gvfs-trash"
                   ]);
                 };
-                dirs = filter (d: elem d.dirPath pathsNeededForBoot) directories;
+                dirs = filter (d: elem d.destination pathsNeededForBoot) directories;
               in
               map mkBindMount dirs;
 
             systemd.mounts =
               let
-                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, ... }: {
+                mkBindMount = { source, destination, hideMount, allowTrash, ... }: {
                   wantedBy = [ "local-fs.target" ];
                   before = [ "local-fs.target" ];
-                  where = concatPaths [ "/" dirPath ];
-                  what = concatPaths [ persistentStoragePath dirPath ];
+                  where = concatPaths [ "/" destination ];
+                  what = source;
                   unitConfig.DefaultDependencies = false;
                   type = "none";
                   options = concatStringsSep "," ([
@@ -318,22 +296,24 @@ in
                 '';
 
                 mkDirWithPerms =
-                  { dirPath
-                  , persistentStoragePath
+                  { source
+                  , destination
                   , user
                   , group
                   , mode
+                  , umask
                   , enableDebugging
                   , ...
                   }:
                   let
                     args = [
-                      persistentStoragePath
-                      dirPath
+                      source
+                      destination
                       user
                       # Home Manager doesn't seem to know about the user's group
-                      (if group == null then users.${user}.group else group)
+                      (if group == null && user != null then users.${user}.group else group)
                       mode
+                      umask
                       enableDebugging
                     ];
                   in
@@ -344,120 +324,10 @@ in
                 # Build an activation script which creates all persistent
                 # storage directories we want to bind mount.
                 dirCreationScript =
-                  let
-                    # The parent directories of files.
-                    fileDirs = unique (catAttrs "parentDirectory" files);
-
-                    # All the directories actually listed by the user and the
-                    # parent directories of listed files.
-                    explicitDirs = directories ++ fileDirs;
-
-                    # Home directories have to be handled specially, since
-                    # they're at the permissions boundary where they
-                    # themselves should be owned by the user and have stricter
-                    # permissions than regular directories, whereas its parent
-                    # should be owned by root and have regular permissions.
-                    #
-                    # This simply collects all the home directories and sets
-                    # the appropriate permissions and ownership.
-                    homeDirs =
-                      foldl'
-                        (state: dir:
-                          let
-                            homeDir = {
-                              directory = dir.home;
-                              dirPath = dir.home;
-                              home = null;
-                              mode = "0700";
-                              user = dir.user;
-                              group = users.${dir.user}.group;
-                              inherit defaultPerms;
-                              inherit (dir) persistentStoragePath enableDebugging;
-                            };
-                          in
-                          if dir.home != null then
-                            if !(elem homeDir state) then
-                              state ++ [ homeDir ]
-                            else
-                              state
-                          else
-                            state
-                        )
-                        [ ]
-                        explicitDirs;
-
-                    # Persistent storage directories. These need to be created
-                    # unless they're at the root of a filesystem.
-                    persistentStorageDirs =
-                      foldl'
-                        (state: dir:
-                          let
-                            persistentStorageDir = {
-                              directory = dir.persistentStoragePath;
-                              dirPath = dir.persistentStoragePath;
-                              persistentStoragePath = "";
-                              home = null;
-                              inherit (dir) defaultPerms enableDebugging;
-                              inherit (dir.defaultPerms) user group mode;
-                            };
-                          in
-                          if dir.home == null && !(elem persistentStorageDir state) then
-                            state ++ [ persistentStorageDir ]
-                          else
-                            state
-                        )
-                        [ ]
-                        (explicitDirs ++ homeDirs);
-
-                    # Generate entries for all parent directories of the
-                    # argument directories, listed in the order they need to
-                    # be created. The parent directories are assigned default
-                    # permissions.
-                    mkParentDirs = dirs:
-                      let
-                        # Create a new directory item from `dir`, the child
-                        # directory item to inherit properties from and
-                        # `path`, the parent directory path.
-                        mkParent = dir: path: {
-                          directory = path;
-                          dirPath =
-                            if dir.home != null then
-                              concatPaths [ dir.home path ]
-                            else
-                              path;
-                          inherit (dir) persistentStoragePath home enableDebugging;
-                          inherit (dir.defaultPerms) user group mode;
-                        };
-                        # Create new directory items for all parent
-                        # directories of a directory.
-                        mkParents = dir:
-                          map (mkParent dir) (parentsOf dir.directory);
-                      in
-                      unique (flatten (map mkParents dirs));
-
-                    persistentStorageDirParents = mkParentDirs persistentStorageDirs;
-
-                    # Parent directories of home folders. This is usually only
-                    # /home, unless the user's home is in a non-standard
-                    # location.
-                    homeDirParents = mkParentDirs homeDirs;
-
-                    # Parent directories of all explicitly listed directories.
-                    parentDirs = mkParentDirs explicitDirs;
-
-                    # All directories in the order they should be created.
-                    allDirs =
-                      persistentStorageDirParents
-                      ++ persistentStorageDirs
-                      ++ homeDirParents
-                      ++ homeDirs
-                      ++ parentDirs
-                      ++ explicitDirs;
-                  in
                   pkgs.writeShellScript "persistence-run-create-directories" ''
                     _status=0
                     trap "_status=1" ERR
-                    ${concatMapStrings mkDirWithPerms allDirs}
+                    ${concatMapStrings mkDirWithPerms sortedDirs.result}
                     exit $_status
                   '';
 
@@ -482,14 +352,14 @@ in
 
             boot.initrd.postMountCommands =
               let
-                neededForBootDirs = filter (dir: elem dir.dirPath pathsNeededForBoot) directories;
-                mkBindMount = { persistentStoragePath, dirPath, ... }:
+                neededForBootDirs = filter (dir: elem dir.destination pathsNeededForBoot) directories;
+                mkBindMount = { source, destination, ... }:
                   let
-                    target = concatPaths [ "/mnt-root" persistentStoragePath dirPath ];
+                    target = concatPaths [ "/mnt-root" source ];
                   in
                   ''
                     mkdir -p ${escapeShellArg target}
-                    mountFS ${escapeShellArgs [ target dirPath ]} bind none
+                    mountFS ${escapeShellArgs [ target destination ]} bind none
                   '';
               in
               mkIf (options.boot.initrd.systemd.enable.visible or true && !config.boot.initrd.systemd.enable)
@@ -502,7 +372,7 @@ in
           # more details, see
           # https://github.com/nix-community/impermanence/issues/229 and
           # https://github.com/nix-community/impermanence/pull/242
-          (mkIf (any (f: f == "/etc/machine-id") (catAttrs "filePath" files)) {
+          (mkIf (any (f: f == "/etc/machine-id") (catAttrs "destination" files)) {
             boot.initrd.systemd.suppressedUnits = [ "systemd-machine-id-commit.service" ];
             systemd.services.systemd-machine-id-commit.unitConfig.ConditionFirstBoot = true;
           })
@@ -525,13 +395,17 @@ in
 
                 directoryAssertions = flatten (catAttrs "assertions" directories);
 
-                filePaths = catAttrs "filePath" files;
+                filePaths = catAttrs "destination" files;
                 duplicateFiles = duplicates filePaths;
 
-                dirPaths = catAttrs "dirPath" directories;
+                dirPaths = catAttrs "destination" directories;
                 duplicateDirs = duplicates dirPaths;
 
-                allPaths = unique (concatMap parentsOf (filePaths ++ dirPaths));
+                # `/` is mounted in stage 1 whether or not
+                # `fileSystems."/".neededForBoot` is set.
+                allPaths = filter (p: p != "/") (unique (concatMap parentsOf (filePaths ++ dirPaths)));
+
+                recursive = recursivePersistentPaths (sortedDirs.result or [ ]);
               in
               submoduleAssertions
               ++ fileAssertions
@@ -589,16 +463,46 @@ in
                           ${concatStringsSep "\n      " duplicateDirs}
                   '';
                 }
+                {
+                  assertion = !(sortedDirs ? cycle);
+                  message =
+                    let
+                      showChain = sep: concatMapStringsSep sep (dir: "'${dir.source}:${dir.destination}'");
+                      dummyDir = { source = "<none>"; destination = "<none>"; };
+                      cycle = showChain " -> " (sortedDirs.cycle or [ dummyDir ]);
+                      loops = showChain ", " (sortedDirs.loops or [ dummyDir ]);
+                    in
+                    ''
+                      environment.persistence:
+                          Unable to topologically sort persistent storage source and destination directories (directories shown below as '<source>:<destination>'):
+
+                          Persistent storage directory dependency path ${cycle} loops to ${loops}.
+
+                          This can happen when the source path of one directory is a prefix of the source path of a second, and the destination path of the second directory is a prefix of the destination path of the first.
+
+                          Issues like these prevent the 'environment.persistence' module from creating source and destination directories and setting their permissions in a stable and consistent order.
+                    '';
+                }
+                {
+                  assertion = recursive == [ ];
+                  message = ''
+                    environment.persistence:
+                        Recursive persistent storage paths are not supported.
+                          ${concatMapStringsSep "\n" (loop: ''
+                          Destination path '${loop.destination}' for source '${loop.source}' is under persistent storage path '${loop.persistentStoragePath}'
+                          '') recursive}
+                  '';
+                }
               ];
 
             warnings =
               let
-                usersWithoutUid = attrNames (filterAttrs (n: u: u.uid == null) config.users.users);
-                groupsWithoutGid = attrNames (filterAttrs (n: g: g.gid == null) config.users.groups);
+                usersWithoutUid = attrNames (filterAttrs (_n: u: u.uid == null) config.users.users);
+                groupsWithoutGid = attrNames (filterAttrs (_n: g: g.gid == null) config.users.groups);
                 varLibNixosPersistent =
                   let
                     varDirs = parentsOf "/var/lib/nixos" ++ [ "/var/lib/nixos" ];
-                    persistedDirs = catAttrs "dirPath" directories;
+                    persistedDirs = catAttrs "destination" directories;
                     mountedDirs = catAttrs "mountPoint" (attrValues config.fileSystems);
                     persistedVarDirs = intersectLists varDirs persistedDirs;
                     mountedVarDirs = intersectLists varDirs mountedDirs;
