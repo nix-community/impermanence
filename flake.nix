@@ -110,13 +110,13 @@
                           "/etc/machine-id"
                           "/etc/ssh/ssh_host_ed25519_key"
                           { file = "/etc/ssh/ssh_host_ed25519_key.pub"; method = "symlink"; }
-                          "/etc/ssh/ssh_host_rsa_key"
+                          { file = "/etc/ssh/ssh_host_rsa_key"; mountOptions = [ "nosuid" "nodev" ]; }
                           "/etc/ssh/ssh_host_rsa_key.pub"
                         ];
                         directories = [
                           { directory = "/etc/nixos"; mode = "0700"; user = "bird"; group = "users"; }
-                          "/var/log"
-                          "/var/lib/bluetooth"
+                          { directory = "/var/log"; mountOptions = [ "noexec" "nosuid" "nodev" ]; }
+                          { directory = "/var/lib/bluetooth"; mountOptions = [ "noexec" ]; }
                           "/var/lib/nixos"
                           "/var/lib/systemd/coredump"
                           "/etc/NetworkManager/system-connections"
@@ -162,6 +162,9 @@
                         persistence.succeed("test ${dir.user} = $(stat -c %U ${targetDir})")
                         persistence.succeed("test ${group} = $(stat -c %G ${targetDir})")
                         persistence.succeed("test ${dir.mode} = $(stat -c %#01a ${targetDir})")
+                        ${lib.concatMapStrings (opt: ''
+                          persistence.succeed("findmnt -no OPTIONS ${dir.dirPath} | tr , '\\n' | grep -qx ${opt}")
+                        '') dir.mountOptions}
                         ${lib.concatMapStrings (parent:
                           let
                             user = if dir.home != null then "bird" else "root";
@@ -192,6 +195,9 @@
                         persistence.wait_for_file("${targetFile}", 1)
                         ${if file.method == "auto" then ''
                           persistence.succeed("diff <(stat -c '%Hd %Ld %i' ${targetFile}) <(stat -c '%Hd %Ld %i' ${file.filePath})")
+                          ${lib.concatMapStrings (opt: ''
+                            persistence.succeed("findmnt -no OPTIONS ${file.filePath} | tr , '\\n' | grep -qx ${opt}")
+                          '') file.mountOptions}
                         '' else ''
                           persistence.succeed("test ${targetFile} = $(readlink -f ${file.filePath})")
                         ''}
@@ -207,7 +213,7 @@
               configuration = {
                 environment.persistence.main.users.bird = {
                   directories = [
-                    "Downloads"
+                    { directory = "Downloads"; mountOptions = [ "noexec" "nosuid" "nodev" ]; }
                     "Music"
                     "Pictures"
                     "Documents"
@@ -236,7 +242,7 @@
                       home.persistence.main = {
                         persistentStoragePath = "/persistent";
                         directories = [
-                          "Downloads"
+                          { directory = "Downloads"; mountOptions = [ "noexec" "nosuid" "nodev" ]; }
                           "Music"
                           "Pictures"
                           "Documents"

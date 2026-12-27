@@ -90,7 +90,7 @@ let
     patchShebangs $out
   '';
 
-  mkPersistFile = { filePath, persistentStoragePath, method, enableDebugging, ... }:
+  mkPersistFile = { filePath, persistentStoragePath, method, mountOptions, enableDebugging, ... }:
     let
       mountPoint = filePath;
       targetFile = concatPaths [ persistentStoragePath filePath ];
@@ -98,6 +98,7 @@ let
         mountPoint
         targetFile
         method
+        (concatStringsSep "," ([ "bind" ] ++ mountOptions))
         enableDebugging
       ];
     in
@@ -268,7 +269,7 @@ in
 
             boot.initrd.systemd.mounts =
               let
-                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, ... }: {
+                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, mountOptions, ... }: {
                   wantedBy = [ "initrd.target" ];
                   before = [ "initrd-nixos-activation.service" ];
                   where = concatPaths [ "/sysroot" dirPath ];
@@ -281,7 +282,7 @@ in
                     "x-gvfs-hide"
                   ] ++ optionals allowTrash [
                     "x-gvfs-trash"
-                  ]);
+                  ] ++ mountOptions);
                 };
                 dirs = filter (d: elem d.dirPath pathsNeededForBoot) directories;
               in
@@ -289,7 +290,7 @@ in
 
             systemd.mounts =
               let
-                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, ... }: {
+                mkBindMount = { dirPath, persistentStoragePath, hideMount, allowTrash, mountOptions, ... }: {
                   wantedBy = [ "local-fs.target" ];
                   before = [ "local-fs.target" ];
                   where = concatPaths [ "/" dirPath ];
@@ -302,7 +303,7 @@ in
                     "x-gvfs-hide"
                   ] ++ optionals allowTrash [
                     "x-gvfs-trash"
-                  ]);
+                  ] ++ mountOptions);
                 };
               in
               map mkBindMount directories;
@@ -483,13 +484,14 @@ in
             boot.initrd.postMountCommands =
               let
                 neededForBootDirs = filter (dir: elem dir.dirPath pathsNeededForBoot) directories;
-                mkBindMount = { persistentStoragePath, dirPath, ... }:
+                mkBindMount = { persistentStoragePath, dirPath, mountOptions, ... }:
                   let
                     target = concatPaths [ "/mnt-root" persistentStoragePath dirPath ];
+                    options = concatStringsSep "," ([ "bind" ] ++ mountOptions);
                   in
                   ''
                     mkdir -p ${escapeShellArg target}
-                    mountFS ${escapeShellArgs [ target dirPath ]} bind none
+                    mountFS ${escapeShellArgs [ target dirPath options ]} none
                   '';
               in
               mkIf (options.boot.initrd.systemd.enable.visible or true && !config.boot.initrd.systemd.enable)

@@ -10,15 +10,16 @@ shopt -s inherit_errexit  # Inherit the errexit option status in subshells.
 trap 'echo Error when executing ${BASH_COMMAND} at line ${LINENO}! >&2' ERR
 
 # Get inputs from command line arguments
-if [[ $# != 4 ]]; then
-    echo "Error: 'mount-file.bash' requires *four* args." >&2
+if [[ $# != 5 ]]; then
+    echo "Error: 'mount-file.bash' requires *five* args." >&2
     exit 1
 fi
 
 mountPoint="$1"
 targetFile="$2"
 method="$3"
-debug="$4"
+mountOptions="$4"
+debug="$5"
 
 trace() {
     if (( debug )); then
@@ -38,14 +39,14 @@ elif [[ -s $mountPoint ]]; then
     exit 1
 elif [[ $method == "auto" && -e $targetFile ]]; then
     touch "$mountPoint"
-    mount -o bind "$targetFile" "$mountPoint"
+    mount -o "$mountOptions" "$targetFile" "$mountPoint"
 elif [[ $method == "auto" && $mountPoint == "/etc/machine-id" ]]; then
     # Work around an issue with persisting /etc/machine-id. For more
     # details, see https://github.com/nix-community/impermanence/pull/242
     echo "Creating initial /etc/machine-id"
     echo "uninitialized" > "$targetFile"
     touch "$mountPoint"
-    mount -o bind "$targetFile" "$mountPoint"
+    mount -o "$mountOptions" "$targetFile" "$mountPoint"
 else
     ln -s "$targetFile" "$mountPoint"
 fi

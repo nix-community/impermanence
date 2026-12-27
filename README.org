@@ -287,6 +287,11 @@
         the trash. If enabled, it sets the mount option ~x-gvfs-trash~
         on all the bind mounts.
 
+      - ~mountOptions~, extra options for all the bind mounts, e.g.
+        ~[ "noexec" "nosuid" "nodev" ]~. Files and directories can
+        replace it with their own. If the persistent volume is mounted
+        ~noexec~, add ~"exec"~ to allow execution.
+
 ****** ~directories~
 
        All directories you want to bind mount to persistent storage. A
@@ -325,6 +330,9 @@
          permissions. Changing this once the directory has been created
          has no effect.
 
+       - ~mountOptions~, extra options for this directory's bind mount.
+         Defaults to the storage location's ~mountOptions~.
+
 ****** ~files~
 
        All files you want to link or bind to persistent storage. A
@@ -354,6 +362,10 @@
          exists in persistent storage and a symlink
          otherwise. ~"symlink"~ uses a symlink regardless. Only change
          this to ~"symlink"~ if ~"auto"~ is giving you issues.
+
+       - ~mountOptions~, extra options for this file's bind mount.
+         Defaults to the storage location's ~mountOptions~. Ignored when
+         the file is symlinked.
 
 ****** ~users.bird~
 
