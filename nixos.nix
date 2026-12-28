@@ -341,7 +341,7 @@ in
                       user
                       # Home Manager doesn't seem to know about the user's group
                       (if group == null then users.${user}.group else group)
-                      mode
+                      (if elem dirPath systemdPrivateDirs then "0700" else mode)
                       enableDebugging
                     ];
                   in
@@ -504,6 +504,9 @@ in
                 (mkAfter (concatMapStrings mkBindMount neededForBootDirs));
           }
 
+          # Fix the mode of private directories that already exist in
+          # persistent storage. The directory creation script only sets the
+          # mode of new ones.
           {
             systemd.tmpfiles.settings.persistence =
               let

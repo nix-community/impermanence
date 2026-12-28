@@ -284,6 +284,13 @@
                   for machine in [fresh, existing, listed]:
                       machine.wait_for_unit("dynamic-user.service")
 
+                  with subtest("Missing private directories are created with the right mode"):
+                      for machine in [fresh, listed]:
+                          # Switching would also apply the tmpfiles rules from
+                          # nixos.nix, which correct the mode
+                          machine.succeed(f"{persist}/activate")
+                          assert_private(machine)
+
                   for dir in private_dirs:
                       existing.succeed(f"mkdir -p -m 0755 /persistent{dir}")
 
