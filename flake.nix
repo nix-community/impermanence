@@ -221,6 +221,82 @@
                 };
               };
             };
+            dynamic-user =
+              let
+                privateDirs = [ "/var/cache/private" "/var/lib/private" "/var/log/private" ];
+                mkNode = directories: {
+                  imports = [ self.nixosModule ];
+
+                  virtualisation.diskImage = "./persistent.qcow2";
+                  virtualisation.fileSystems = {
+                    "/" = {
+                      fsType = lib.mkForce "tmpfs";
+                      device = lib.mkForce "none";
+                      neededForBoot = true;
+                    };
+                    "/persistent" = {
+                      device = "/dev/vda";
+                      fsType = "ext4";
+                      neededForBoot = true;
+                    };
+                  };
+
+                  systemd.services.dynamic-user = {
+                    wantedBy = [ "multi-user.target" ];
+                    serviceConfig = {
+                      Type = "exec";
+                      DynamicUser = true;
+                      CacheDirectory = "dynamic-user";
+                      StateDirectory = "dynamic-user";
+                      LogsDirectory = "dynamic-user";
+                      ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+                    };
+                  };
+
+                  specialisation.persist.configuration = {
+                    environment.persistence."/persistent" = { inherit directories; enableWarnings = false; };
+                  };
+                };
+                serviceDirs = map (dir: "${dir}/dynamic-user") privateDirs;
+              in
+              pkgs.testers.runNixOSTest {
+                name = "dynamic-user-persistence";
+                nodes = {
+                  # No private directories in persistent storage
+                  fresh = mkNode serviceDirs;
+                  # Private directories with the wrong mode in persistent storage
+                  existing = mkNode serviceDirs;
+                  # Private directories themselves persisted, without setting mode
+                  listed = mkNode privateDirs;
+                };
+                testScript = ''
+                  private_dirs = "${toString privateDirs}".split()
+                  persist = "/run/booted-system/specialisation/persist"
+
+                  def assert_private(machine):
+                      for dir in private_dirs:
+                          for path in [dir, f"/persistent{dir}"]:
+                              mode = machine.succeed(f"stat -c %a {path}").strip()
+                              assert mode == "700", f"{path} has mode {mode}"
+
+                  start_all()
+
+                  for machine in [fresh, existing, listed]:
+                      machine.wait_for_unit("dynamic-user.service")
+
+                  for dir in private_dirs:
+                      existing.succeed(f"mkdir -p -m 0755 /persistent{dir}")
+
+                  for machine in [fresh, existing, listed]:
+                      with subtest(f"Services with DynamicUser start after switching on {machine.name}"):
+                          # Both switches copy the modes from persistent storage, but
+                          # only the first one applies the tmpfiles rules afterwards
+                          for _ in range(2):
+                              machine.succeed(f"{persist}/bin/switch-to-configuration test")
+                              assert_private(machine)
+                              machine.succeed("systemctl restart dynamic-user.service")
+                '';
+              };
             home-manager = mkTest {
               name = "hm-persistence";
               configuration = { config, ... }:

@@ -323,7 +323,9 @@
          (e.g. ~0700~) or a symbolic mode (e.g. ~u=rwx,g=,o=~). Parent
          directories that don't yet exist are created with default
          permissions. Changing this once the directory has been created
-         has no effect.
+         has no effect. Regardless of this option, ~/var/cache/private~,
+         ~/var/lib/private~ and ~/var/log/private~ always get mode
+         ~0700~ because systemd requires it.
 
 ****** ~files~
 
