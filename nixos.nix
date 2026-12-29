@@ -110,6 +110,14 @@ let
     user = "root";
     group = "root";
   };
+
+  # systemd refuses to start services with `DynamicUser` enabled if
+  # other users can access these directories.
+  systemdPrivateDirs = [
+    "/var/cache/private"
+    "/var/lib/private"
+    "/var/log/private"
+  ];
 in
 {
   options = {
@@ -333,7 +341,7 @@ in
                       user
                       # Home Manager doesn't seem to know about the user's group
                       (if group == null then users.${user}.group else group)
-                      mode
+                      (if elem dirPath systemdPrivateDirs then "0700" else mode)
                       enableDebugging
                     ];
                   in
@@ -494,6 +502,26 @@ in
               in
               mkIf (options.boot.initrd.systemd.enable.visible or true && !config.boot.initrd.systemd.enable)
                 (mkAfter (concatMapStrings mkBindMount neededForBootDirs));
+          }
+
+          # Fix the mode of private directories that already exist in
+          # persistent storage. The directory creation script only sets the
+          # mode of new ones.
+          {
+            systemd.tmpfiles.settings.persistence =
+              let
+                mkRules = { dirPath, persistentStoragePath, ... }:
+                  map
+                    (dir: {
+                      ${concatPaths [ persistentStoragePath dir ]}.d = {
+                        mode = "0700";
+                        user = "root";
+                        group = "root";
+                      };
+                    })
+                    (intersectLists systemdPrivateDirs (parentsOf dirPath ++ [ dirPath ]));
+              in
+              mkMerge (concatMap mkRules (directories ++ catAttrs "parentDirectory" files));
           }
 
           # Work around an issue with persisting /etc/machine-id where the
